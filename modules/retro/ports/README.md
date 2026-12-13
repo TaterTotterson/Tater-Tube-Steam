@@ -2,10 +2,11 @@
 
 Port manifests describe allowlisted native game engines. Approved engines can
 be bundled, but no ROM, disc image, BIOS, user-generated game archive, extracted
-game asset, or credential is shipped. Most ports validate a user's ROM by size
-and cryptographic hash and copy it into the port's private writable directory.
-Disc-aware ports may explicitly delegate revision validation to their engine and
-stream the image directly from the configured game library.
+game asset, or credential is shipped. Bundled ports match filenames and extensions
+without ROM MD5/SHA checks or an engine preflight. Matching ignores case, spaces
+and punctuation and recognizes canonical baserom names. Engines handle ROM
+compatibility at launch. Cartridge copies run outside the UI thread and Home
+cancels preparation; disc ports stream from the configured game library.
 
 Game Center supports both conventional SMB/NAS libraries with system folders
 directly under the configured root and the main RetroNAS layout. New
@@ -25,7 +26,7 @@ SteamOS release uses its Ubuntu 22.04 builder, while Raspberry Pi releases build
 the same pinned source natively for arm64.
 
 The 2 Ship 2 Harkinian integration is built from pinned 4.0.2 source. Its patch
-automatically imports the ROM that Game Center has already validated, avoiding
+automatically imports the ROM selected by Game Center, avoiding
 desktop file-picker dialogs on a controller-only system, and labels the normal
 quit command **Exit to Tater Tube**. The generated `mm.o2r` remains in the port's
 private user directory and is never part of a release. Developers can rebuild
@@ -33,14 +34,14 @@ the engine with `scripts/build-2ship2harkinian-port.sh`.
 
 The Ship of Harkinian integration is built from pinned 9.2.3 source. It accepts
 the upstream-supported Ocarina of Time ROM hashes, automatically processes the
-ROM already validated by Game Center, and changes the normal quit action to
+ROM selected by Game Center, and changes the normal quit action to
 **Exit to Tater Tube**. The user-generated `oot.o2r` or `oot-mq.o2r` remains in
 the port's private user directory. Only the engine and its port-owned `soh.o2r`
 are bundled. Developers can rebuild it with `scripts/build-shipwright-port.sh`.
 
 The SpaghettiKart integration is built from pinned 1.0.0 source. It accepts the
 upstream-supported Mario Kart 64 (USA) ROM, automatically processes the ROM
-already validated by Game Center, enables controller navigation, and provides
+selected by Game Center, enables controller navigation, and provides
 **Exit to Tater Tube** in its settings menu. The user-generated `mk64.o2r`
 remains in the port's private user directory. Only the engine and its port-owned
 `spaghetti.o2r` are bundled. Developers can rebuild it with
@@ -48,7 +49,7 @@ remains in the port's private user directory. Only the engine and its port-owned
 
 The Starship integration is built from pinned 2.0.0 source. It accepts the
 upstream-supported Star Fox 64 USA 1.0 and 1.1 ROMs, automatically processes the
-ROM already validated by Game Center, enables controller navigation, and labels
+ROM selected by Game Center, enables controller navigation, and labels
 the normal quit action **Exit to Tater Tube**. The user-generated `sf64.o2r`
 remains in the port's private user directory. Only the CC0 engine and its
 port-owned `starship.o2r` are bundled. Developers can rebuild it with
@@ -58,9 +59,8 @@ The Dusklight integration is built from pinned 1.4.1 CC0 source. It accepts the
 upstream-supported GameCube USA and EUR releases in ISO/GCM, CISO, GCZ, NFS,
 RVZ, WBFS, WIA, or TGC form. Game Center also recognizes legacy `.nkit.iso`
 images and uses them directly when Dusklight's disc loader can open their data
-partition and filesystem. Because compressed disc images do not have stable
-whole-file hashes, the preflight checks the game, supported region, and actual
-disc filesystem instead. Game Center passes the read-only RetroNAS path
+partition and filesystem. Filename discovery does not start a disc preflight;
+the engine checks the selected image when it starts. Game Center passes the read-only RetroNAS path
 directly to the engine instead of copying a multi-gigabyte image into local
 storage. Flat `GameCube` folders and the grouped `nintendo/gamecube` layout are
 both supported. Its normal quit menu is labelled **Exit to Tater Tube**. Developers

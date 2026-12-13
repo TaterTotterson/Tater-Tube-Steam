@@ -29,14 +29,14 @@ FocusScope {
     property bool gameSessionActive: false
     property bool scanningLibrary: false
     property int loadingFrame: 0
-    property int scanMessageIndex: 0
+    property string scanProgressMessage: "READING GAME FOLDERS..."
+    property bool preparingPort: false
+    property string downloadTitle: ""
+    property real downloadReceived: 0
+    property real downloadTotal: 0
+    property real downloadSpeed: 0
+    property bool downloadingRom: false
     property var pendingGameActivity: ({})
-    readonly property var scanMessages: [
-        "CHECKING RETRONAS...",
-        "READING GAME FOLDERS...",
-        "VERIFYING GAME PORTS...",
-        "BUILDING GAME LIST..."
-    ]
 
     focus: true
 
@@ -221,7 +221,7 @@ FocusScope {
         var cached = status.gameCacheAvailable === true
         mode = "loading"
         scanningLibrary = !cached
-        scanMessageIndex = 0
+        scanProgressMessage = "READING GAME FOLDERS..."
         statusText = cached ? "LOADING GAME LIBRARY" : "SCANNING GAME LIBRARY"
         retroBackend.load_systems()
     }
@@ -384,6 +384,12 @@ FocusScope {
     }
 
     Keys.onPressed: function(event) {
+        if (mode === "loading" && preparingPort
+                && (event.key === Qt.Key_Escape || event.key === Qt.Key_Backspace || event.key === Qt.Key_Back)) {
+            retroBackend.stop_game()
+            event.accepted = true
+            return
+        }
         if (mode === "setup") {
             if (event.key === Qt.Key_Escape || event.key === Qt.Key_Backspace || event.key === Qt.Key_Back) {
                 goBack()
@@ -484,15 +490,31 @@ FocusScope {
         onTriggered: loadingFrame = (loadingFrame + 1) % 120
     }
 
-    Timer {
-        interval: 1150
-        repeat: true
-        running: mode === "loading" && scanningLibrary
-        onTriggered: scanMessageIndex = (scanMessageIndex + 1) % scanMessages.length
-    }
 
     Connections {
         target: retroBackend
+
+        function onLibraryScanProgress(message) {
+            if (scanningLibrary && mode === "loading") scanProgressMessage = message
+        }
+        function onDownloadProgress(received, total, bytesPerSecond) {
+            if (!preparingPort) return
+            downloadingRom = true
+            downloadReceived = received
+            downloadTotal = total
+            downloadSpeed = bytesPerSecond
+        }
+        function onGamePreparing(title) {
+            downloadTitle = title || "GAME"
+            downloadReceived = 0
+            downloadTotal = 0
+            downloadSpeed = 0
+            downloadingRom = false
+            preparingPort = true
+            scanningLibrary = false
+            statusText = "PREPARING " + (title || "GAME")
+            mode = "loading"
+        }
 
         function onMountFinished(ok, message) {
             mounting = false
@@ -535,6 +557,7 @@ FocusScope {
         }
 
         function onGameStarted(title) {
+            preparingPort = false
             scanningLibrary = false
             statusText = "PLAYING " + (title || "GAME")
             mode = "playing"
@@ -547,12 +570,14 @@ FocusScope {
         }
 
         function onGameFinished() {
+            preparingPort = false
             gameSessionActive = false
             if (mode === "playing" || mode === "loading")
                 mode = gameRows.length > 0 ? "games" : "systems"
         }
 
         function onErrorOccurred(message) {
+            preparingPort = false
             pendingGameActivity = ({})
             gameSessionActive = false
             scanningLibrary = false
@@ -599,9 +624,28 @@ FocusScope {
         anchors.leftMargin: root.sw * 0.125
     }
 
+    RomDownloadScreen {
+        visible: mode === "loading" && preparingPort
+        anchors.horizontalCenter: parent.horizontalCenter
+        anchors.verticalCenter: parent.verticalCenter
+        anchors.verticalCenterOffset: root.sh * 0.075
+        width: root.sw * 0.78
+        height: root.sh * 0.49
+        gameTitle: downloadTitle
+        received: downloadReceived
+        total: downloadTotal
+        speed: downloadSpeed
+        downloading: downloadingRom
+        primaryColor: root.primaryColor
+        secondaryColor: root.secondaryColor
+        accentColor: root.accentColor
+        fontFamily: root.globalFont
+        frame: loadingFrame
+    }
+
     Item {
         id: loadingScreen
-        visible: mode === "loading"
+        visible: mode === "loading" && !preparingPort
         anchors.centerIn: parent
         width: root.sw * 0.72
         height: root.sh * 0.42
@@ -673,7 +717,7 @@ FocusScope {
             anchors.bottomMargin: root.sh * 0.018
             anchors.horizontalCenter: parent.horizontalCenter
             width: parent.width
-            text: scanningLibrary ? scanMessages[scanMessageIndex] : "PLEASE WAIT..."
+            text: scanningLibrary ? scanProgressMessage : (preparingPort ? "HOME TO CANCEL" : "PLEASE WAIT...")
             color: root.secondaryColor
             font.family: root.globalFont
             font.capitalization: Font.AllUppercase

@@ -1,4 +1,7 @@
 #include "modules/retro/RetroBackend.h"
+#include "modules/retro/GamePortCatalog.h"
+#include <QJsonArray>
+#include <QDirIterator>
 
 #include <QDir>
 #include <QFile>
@@ -37,6 +40,156 @@ private:
     }
 
 private slots:
+    void matchesRemotePortNamesWithoutDownloadingOrHashing()
+    {
+        QTemporaryDir temporary;
+        QVERIFY(temporary.isValid());
+        const QString appRoot = temporary.filePath("app");
+        const QString dataRoot = temporary.filePath("data");
+        const QString engineRoot = temporary.filePath("engines");
+        const QString copyLog = temporary.filePath("copy-log");
+        const QString engineLog = temporary.filePath("engine-log");
+        const auto executable = QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner;
+        writeFile(QDir(engineRoot).filePath("fixture-engine"),
+                  ("#!/bin/sh\ntouch '" + engineLog + "'\n").toUtf8(), executable);
+        const QJsonObject config{{"modules", QJsonObject{{"com.240mp.retro", QJsonObject{
+            {"retronas_host", "retronas.local"}, {"retronas_share", "retronas"},
+            {"retronas_path", "roms"}, {"retronas_username", "guest"}, {"ports_path", engineRoot}
+        }}}}};
+        writeFile(QDir(dataRoot).filePath("config.json"), QJsonDocument(config).toJson());
+        const QJsonObject executableMap{{GamePortCatalog::currentPlatformKey(), QJsonArray{"fixture-engine"}}};
+        const QJsonObject cartridge{
+            {"schemaVersion", 1}, {"id", "fixture"}, {"title", "Fixture Port"},
+            {"romValidation", "name"}, {"romFolders", QJsonArray{"N64", "nintendo/nintendo64"}},
+            {"romExtensions", QJsonArray{"z64"}}, {"romNameHints", QJsonArray{"super mario 64"}},
+            {"executables", executableMap},
+            {"romRequirements", QJsonArray{QJsonObject{{"label", "fixture"}, {"fileName", "baserom.us.z64"},
+                 {"hashAlgorithm", "md5"}, {"hash", QString(32, '0')}, {"size", 8388608}}}}
+        };
+        const QJsonObject disc{
+            {"schemaVersion", 1}, {"id", "disc"}, {"title", "Disc Port"},
+            {"romValidation", "name"}, {"romAccess", "direct"},
+            {"romFolders", QJsonArray{"GameCube", "nintendo/gamecube"}},
+            {"romExtensions", QJsonArray{"iso"}}, {"romNameHints", QJsonArray{"twilight princess"}},
+            {"executables", executableMap}
+        };
+        writeFile(QDir(appRoot).filePath("modules/retro/ports/fixture.json"), QJsonDocument(cartridge).toJson());
+        writeFile(QDir(appRoot).filePath("modules/retro/ports/disc.json"), QJsonDocument(disc).toJson());
+        const QByteArray listing = R"JSON([{"Path":"nintendo/nintendo64/Super_Mario_64 (USA).z64","Size":14},
+            {"Path":"nintendo/nintendo64/Unrelated Game.z64","Size":8388608},
+            {"Path":"nintendo/nintendo64/._Super_Mario_64.z64","Size":17},
+            {"Path":"nintendo/gamecube/Twilight Princess (USA).iso","Size":1234567890}])JSON";
+        QByteArray rclone("#!/bin/sh\ncase \"$1\" in\n");
+        rclone += "obscure) printf 'protected-password\\n';;\n";
+        rclone += "mount) exit 1;;\n";
+        rclone += "lsjson) cat <<'CATALOG'\n" + listing + "\nCATALOG\n;;\n";
+        rclone += ("copyto) printf '%s\\n' \"$2\" >> '" + copyLog + "'; printf 'not-a-real-rom' > \"$3\";;\n").toUtf8();
+        rclone += "*) exit 2;;\nesac\n";
+        writeFile(QDir(appRoot).filePath("vendor/rclone/bin/rclone"), rclone, executable);
+
+        RetroBackend backend(appRoot, dataRoot);
+        QSignalSpy mountSpy(&backend, &RetroBackend::mountFinished);
+        backend.mount_retronas("retronas.local", "retronas", "roms", "guest", "");
+        QCOMPARE(mountSpy.size(), 1);
+        QVERIFY(mountSpy.first().at(0).toBool());
+        QVERIFY(!QFile::exists(copyLog));
+        QSignalSpy gamesSpy(&backend, &RetroBackend::gamesLoaded);
+        backend.load_games("ports");
+        QCOMPARE(gamesSpy.size(), 1);
+        const QVariantList ports = gamesSpy.first().at(0).toList();
+        QCOMPARE(ports.size(), 2); // No unrelated or AppleDouble entries.
+        QString selected;
+        for (const QVariant &value : ports) {
+            const QVariantMap game = value.toMap();
+            QCOMPARE(game.value("status").toString(), QString("READY TO DOWNLOAD"));
+            QVERIFY(game.value("romPath").toString().startsWith("retronas-cache:/"));
+            if (game.value("portId").toString() == "fixture") selected = game.value("romPath").toString();
+        }
+        QVERIFY(!selected.isEmpty());
+        QVERIFY(!QFile::exists(copyLog));
+        QVERIFY(!QFile::exists(engineLog));
+
+        // Only selection downloads a file. Home-style cancellation during
+        // preparation must prevent the engine from starting afterward.
+        QSignalSpy preparingSpy(&backend, &RetroBackend::gamePreparing);
+        const auto cancel = connect(&backend, &RetroBackend::gamePreparing, &backend, &RetroBackend::stop_game);
+        backend.launch_port("fixture", selected);
+        QTRY_COMPARE(preparingSpy.size(), 1);
+        QVERIFY(!backend.isRunning());
+        QVERIFY(!QFile::exists(copyLog)); // Cancel before any data is fetched.
+        disconnect(cancel);
+        connect(&backend, &RetroBackend::gamePreparing, &backend, [&]() {
+            if (preparingSpy.size() == 3) backend.stop_game(); // Then cancel after download, before engine launch.
+        });
+        backend.launch_port("fixture", selected);
+        QTRY_COMPARE(preparingSpy.size(), 3);
+        QVERIFY(!backend.isRunning());
+        QFile copies(copyLog); QVERIFY(copies.open(QIODevice::ReadOnly));
+        const QStringList paths = QString::fromUtf8(copies.readAll()).split('\n', Qt::SkipEmptyParts);
+        QCOMPARE(paths.size(), 1);
+        QVERIFY(paths.first().endsWith("Super_Mario_64 (USA).z64"));
+        QVERIFY(!QFile::exists(engineLog));
+    }
+
+    void downloadsWithProgressAndCancelsWithoutPartialRoms()
+    {
+        QTemporaryDir temporary;
+        const QString app = temporary.filePath("app");
+        const QString data = temporary.filePath("data");
+        const QString engineLog = temporary.filePath("retroarch-args");
+        const auto executable = QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner;
+        writeFile(data + "/config.json", QJsonDocument(QJsonObject{{"modules", QJsonObject{
+            {"com.240mp.retro", QJsonObject{{"retronas_host", "test.local"}, {"retronas_share", "roms"},
+                {"retronas_path", ""}}}}}}).toJson());
+        writeFile(app + "/vendor/retroarch/cores/nestopia_libretro.so", "core");
+        writeFile(app + "/vendor/retroarch/bin/retroarch",
+                  ("#!/bin/sh\nprintf '%s\\n' \"$@\" > '" + engineLog + "'\n").toUtf8(), executable);
+        writeFile(app + "/vendor/rclone/bin/rclone", QByteArrayLiteral(
+            "#!/usr/bin/python3\n"
+            "import sys,json,time\n"
+            "op=sys.argv[1]\n"
+            "if op=='obscure': print('protected-password')\n"
+            "elif op=='mount': sys.exit(1)\n"
+            "elif op=='lsjson': print(json.dumps([{'Path':'NES/Progress.nes','Size':1048576}]))\n"
+            "elif op=='copyto':\n"
+            " with open(sys.argv[3],'wb') as f:\n"
+            "  for i in range(16): f.write(b'x'*65536); f.flush(); time.sleep(.04)\n"
+            "else: sys.exit(2)\n"), executable);
+        RetroBackend backend(app, data);
+        QSignalSpy mounts(&backend, &RetroBackend::mountFinished);
+        backend.mount_retronas("test.local", "roms", "", "guest", "");
+        QCOMPARE(mounts.size(), 1); QVERIFY(mounts.first().first().toBool());
+        QSignalSpy games(&backend, &RetroBackend::gamesLoaded);
+        backend.load_games("nes");
+        const auto list = games.first().first().toList();
+        QCOMPARE(list.size(), 1);
+        const QString remote = list.first().toMap().value("path").toString();
+        QSignalSpy progress(&backend, &RetroBackend::downloadProgress);
+        QSignalSpy finished(&backend, &RetroBackend::gameFinished);
+        QSignalSpy errors(&backend, &RetroBackend::errorOccurred);
+        const auto cancel = connect(&backend, &RetroBackend::downloadProgress, &backend,
+            [&](qint64 done, qint64 total, double) {
+                if (done > 0 && done < total) backend.stop_game();
+            });
+        backend.launch_game("nes", remote);
+        QTRY_VERIFY(finished.size() > 0);
+        QVERIFY(!backend.isRunning()); QVERIFY(progress.size() > 1);
+        QVERIFY(!QFile::exists(engineLog));
+        QDirIterator it(data + "/retronas-download-cache", QDir::Files | QDir::Hidden, QDirIterator::Subdirectories);
+        QVERIFY(!it.hasNext()); // Cancel removes the disposable file, never launching it.
+        disconnect(cancel);
+        finished.clear(); progress.clear();
+        backend.launch_game("nes", remote);
+        QTRY_VERIFY_WITH_TIMEOUT(QFile::exists(engineLog), 5000);
+        QCOMPARE(errors.size(), 0);
+        QVERIFY(progress.size() > 2);
+        QVERIFY(progress.last().at(0).toLongLong() == 1048576);
+        QFile args(engineLog); QVERIFY(args.open(QIODevice::ReadOnly));
+        const QString launchArgs = QString::fromUtf8(args.readAll());
+        QVERIFY(launchArgs.contains("/retronas-download-cache/"));
+        QVERIFY(!launchArgs.contains(".tater-download"));
+    }
+
     void catalogsRemoteGamesWithoutFuse()
     {
         QTemporaryDir temporary;

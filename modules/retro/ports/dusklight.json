@@ -5,7 +5,7 @@
   "sourceUrl": "https://github.com/TwilitRealm/dusklight",
   "distribution": "bundled-patched-engine",
   "engineEnvironment": "TATER_TUBE_DUSKLIGHT",
-  "romValidation": "engine",
+  "romValidation": "name",
   "romAccess": "direct",
   "romFolders": [
     "nintendo/gamecube",
@@ -48,5 +48,8 @@
   "crtLaunchArguments": [
     "--cvar",
     "game.internalResolutionScale=1"
+  ],
+  "romNameHints": [
+    "twilight princess"
   ]
 }

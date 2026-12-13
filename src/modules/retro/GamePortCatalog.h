@@ -8,6 +8,10 @@
 #include <QString>
 #include <QStringList>
 #include <QtGlobal>
+#include <functional>
+#include "RomCache.h"
+
+using GamePortCancelCheck = std::function<bool()>;
 
 struct GamePortRomRequirement {
     QString label;
@@ -27,6 +31,7 @@ struct GamePortDefinition {
     QString romAccess = QStringLiteral("copy");
     QStringList romFolders;
     QStringList romExtensions;
+    QStringList romNameHints;
     QList<GamePortRomRequirement> romRequirements;
     QMap<QString, QStringList> executables;
     QStringList validationArguments;
@@ -52,15 +57,19 @@ public:
                                  QString *libraryFolderPath = nullptr,
                                  QString *contentPath = nullptr);
     static QStringList findRomCandidates(const GamePortDefinition &port,
-                                         const QString &gamesRoot);
+                                         const QString &gamesRoot,
+                                         const GamePortCancelCheck &cancelled = {});
     static bool remotePathCanProvideRom(const GamePortDefinition &port,
                                         const QString &relativePath);
+    static bool matchesRomFileName(const GamePortDefinition &port, const QString &path,
+                                    QString *stagedFileName = nullptr);
     static bool romMatches(const GamePortDefinition &port,
                            const QString &path,
                            QString *stagedFileName = nullptr,
                            QHash<QString, QByteArray> *hashCache = nullptr,
                            const QString &enginePath = QString(),
-                           QString *validationError = nullptr);
+                           QString *validationError = nullptr,
+                           const GamePortCancelCheck &cancelled = {});
     static QString findMatchingRom(const GamePortDefinition &port,
                                    const QStringList &candidates,
                                    QString *stagedFileName = nullptr,
@@ -76,7 +85,10 @@ public:
                          const QString &dataRoot,
                          QString *stagedPath,
                          QString *error,
-                         const QString &enginePath = QString());
+                         const QString &enginePath = QString(),
+                         const GamePortCancelCheck &cancelled = {},
+                         const RomCache::Progress &progress = {},
+                         qint64 cacheLimitBytes = 0);
     static QStringList launchArguments(const GamePortDefinition &port,
                                        const QString &enginePath,
                                        const QString &romPath,

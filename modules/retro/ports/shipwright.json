@@ -153,5 +153,10 @@
       "shipwright"
     ]
   },
-  "launchArguments": []
+  "launchArguments": [],
+  "romValidation": "name",
+  "romNameHints": [
+    "ocarina of time",
+    "baserom.oot."
+  ]
 }

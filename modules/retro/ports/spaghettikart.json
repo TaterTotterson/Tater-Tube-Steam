@@ -31,5 +31,10 @@
       "spaghettikart"
     ]
   },
-  "launchArguments": []
+  "launchArguments": [],
+  "romValidation": "name",
+  "romNameHints": [
+    "mario kart 64",
+    "baserom.mk64."
+  ]
 }

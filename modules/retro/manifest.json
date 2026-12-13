@@ -53,14 +53,34 @@
       "type": "list_single",
       "options_source": "dynamic",
       "options_slot": "load_core_install_status_options",
-      "targets": ["raspberry-pi"]
+      "targets": [
+        "raspberry-pi"
+      ]
     },
     {
       "key": "install_game_cores",
       "label": "INSTALL / REFRESH CORES",
       "type": "action",
       "action_slot": "install_game_cores",
-      "targets": ["raspberry-pi"]
+      "targets": [
+        "raspberry-pi"
+      ]
+    },
+    {
+      "key": "rom_cache_limit",
+      "label": "ROM DOWNLOAD CACHE LIMIT",
+      "type": "list_single",
+      "options": [
+        "Auto (50%, max 128 GB)",
+        "4 GB",
+        "8 GB",
+        "16 GB",
+        "32 GB",
+        "64 GB",
+        "128 GB",
+        "256 GB"
+      ],
+      "default": "Auto (50%, max 128 GB)"
     },
     {
       "key": "refresh_game_cache",

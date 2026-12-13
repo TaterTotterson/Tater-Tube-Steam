@@ -1,14 +1,15 @@
 {
-  "version": "v1.9.7",
-  "app_version": "1.9.7",
+  "version": "v1.9.8",
+  "app_version": "1.9.8",
   "channel": "main",
   "repo": "https://github.com/TaterTotterson/Tater-Tube-Steam",
   "manifest_url": "https://github.com/TaterTotterson/Tater-Tube-Steam/releases/latest/download/update-manifest.json",
-  "binary_archive": "https://github.com/TaterTotterson/Tater-Tube-Steam/releases/download/v1.9.7/Tater-Tube-Steam-v1.9.7-linux-x86_64.tar.zst",
-  "source_archive": "https://github.com/TaterTotterson/Tater-Tube-Steam/archive/refs/tags/v1.9.7.tar.gz",
+  "binary_archive": "https://github.com/TaterTotterson/Tater-Tube-Steam/releases/download/v1.9.8/Tater-Tube-Steam-v1.9.8-linux-x86_64.tar.zst",
+  "source_archive": "https://github.com/TaterTotterson/Tater-Tube-Steam/archive/refs/tags/v1.9.8.tar.gz",
   "notes": [
-    "Extends flat SMB and NAS library support to all six bundled Game Center ports while retaining the grouped RetroNAS layout.",
-    "Recognizes common N64, Nintendo 64, Nintendo64, GameCube, Game Cube, and Nintendo GameCube folder names for local and remote libraries.",
-    "Refreshes the game-library cache once after updating so ports are rediscovered automatically."
+    "Matches all six bundled game-port ROMs by filename without MD5/SHA scans or preflight extraction.",
+    "Shows game download progress, transferred bytes and speed, with Home to cancel preparation safely.",
+    "Manages downloaded ROMs in a least-recently-played cache: half the data drive by default, capped at 128 GB, with configurable limits up to 256 GB.",
+    "Applies the same download and storage handling to mounted RetroNAS libraries and the download-only fallback, preserving saves, settings and source games."
   ]
 }

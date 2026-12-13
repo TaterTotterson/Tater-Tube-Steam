@@ -48,5 +48,10 @@
     "{displayWidth}",
     "--height",
     "{displayHeight}"
+  ],
+  "romValidation": "name",
+  "romNameHints": [
+    "super mario 64",
+    "baserom.us"
   ]
 }

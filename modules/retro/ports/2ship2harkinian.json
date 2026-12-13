@@ -38,5 +38,10 @@
       "2ship2harkinian"
     ]
   },
-  "launchArguments": []
+  "launchArguments": [],
+  "romValidation": "name",
+  "romNameHints": [
+    "majora",
+    "baserom.mm."
+  ]
 }

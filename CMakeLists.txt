@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(TaterTube VERSION 1.9.7 LANGUAGES CXX)
+project(TaterTube VERSION 1.9.8 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -29,6 +29,7 @@ add_executable(240mp
     src/AppCore.cpp
     src/modules/local_files/LocalFilesBackend.cpp
     src/modules/emby_jellyfin/EmbyJellyfinBackend.cpp
+    src/modules/retro/RomCache.cpp
     src/modules/retro/GamePortCatalog.cpp
     src/modules/retro/RetroBackend.cpp
     src/modules/youtube_playlist/YouTubePlaylistBackend.cpp
@@ -213,8 +214,22 @@ endif()
 if(BUILD_TESTING)
     find_package(Qt6 QUIET COMPONENTS Test)
     if(TARGET Qt6::Test)
+        add_executable(rom-download-ui-test tests/RomDownloadUiTest.cpp)
+        target_include_directories(rom-download-ui-test PRIVATE src)
+        target_compile_definitions(rom-download-ui-test PRIVATE TATER_TUBE_TEST_APP_ROOT="${CMAKE_CURRENT_SOURCE_DIR}")
+        target_link_libraries(rom-download-ui-test PRIVATE Qt6::Quick Qt6::Test)
+        add_test(NAME rom-download-ui COMMAND rom-download-ui-test)
+        set_tests_properties(rom-download-ui PROPERTIES ENVIRONMENT
+            "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software;QSG_RENDER_LOOP=basic")
+
+        add_executable(rom-cache-test tests/RomCacheTest.cpp src/modules/retro/RomCache.cpp)
+        target_include_directories(rom-cache-test PRIVATE src)
+        target_link_libraries(rom-cache-test PRIVATE Qt6::Core Qt6::Test)
+        add_test(NAME rom-cache COMMAND rom-cache-test)
+
         add_executable(game-port-catalog-test
             tests/GamePortCatalogTest.cpp
+            src/modules/retro/RomCache.cpp
             src/modules/retro/GamePortCatalog.cpp
         )
         target_include_directories(game-port-catalog-test PRIVATE src)
@@ -248,6 +263,7 @@ if(BUILD_TESTING AND TATER_TUBE_STEAM AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
 
     add_executable(retronas-fallback-test
         tests/RetroNasFallbackTest.cpp
+        src/modules/retro/RomCache.cpp
         src/modules/retro/GamePortCatalog.cpp
         src/modules/retro/RetroBackend.cpp
     )

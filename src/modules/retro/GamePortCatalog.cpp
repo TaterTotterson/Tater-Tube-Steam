@@ -3,6 +3,7 @@
 #include <QCryptographicHash>
 #include <QDir>
 #include <QDirIterator>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
@@ -205,7 +206,8 @@ QCryptographicHash::Algorithm hashAlgorithm(const QString &name, bool *ok)
     return QCryptographicHash::Sha256;
 }
 
-QByteArray fileHash(const QString &path, QCryptographicHash::Algorithm algorithm)
+QByteArray fileHash(const QString &path, QCryptographicHash::Algorithm algorithm,
+                    const GamePortCancelCheck &cancelled)
 {
     QFile file(path);
     if (!file.open(QIODevice::ReadOnly))
@@ -213,6 +215,7 @@ QByteArray fileHash(const QString &path, QCryptographicHash::Algorithm algorithm
 
     QCryptographicHash hash(algorithm);
     while (!file.atEnd()) {
+        if (cancelled && cancelled()) return {};
         const QByteArray block = file.read(1024 * 1024);
         if (block.isEmpty() && file.error() != QFile::NoError)
             return {};
@@ -250,7 +253,8 @@ QString engineValidationFailure(const GamePortDefinition &port,
 }
 
 bool engineValidatesRom(const GamePortDefinition &port, const QString &enginePath,
-                        const QFileInfo &romInfo, QString *validationError)
+                        const QFileInfo &romInfo, QString *validationError,
+                        const GamePortCancelCheck &cancelled)
 {
     const QFileInfo engineInfo(enginePath);
     if (!engineInfo.isFile() || !engineInfo.isExecutable()
@@ -280,7 +284,17 @@ bool engineValidatesRom(const GamePortDefinition &port, const QString &enginePat
             *validationError = QStringLiteral("THE GAME PORT VALIDATOR COULD NOT START");
         return false;
     }
-    if (!validator.waitForFinished(30000)) {
+    QElapsedTimer timer;
+    timer.start();
+    while (validator.state() != QProcess::NotRunning && timer.elapsed() < 30000) {
+        if (cancelled && cancelled()) {
+            validator.kill();
+            validator.waitForFinished(1000);
+            return false;
+        }
+        validator.waitForFinished(100);
+    }
+    if (validator.state() != QProcess::NotRunning) {
         validator.kill();
         validator.waitForFinished(1000);
         qWarning("[game-port] %s disc validation timed out: %s",
@@ -374,6 +388,7 @@ QList<GamePortDefinition> GamePortCatalog::load(const QString &appRoot,
                              .toString(QStringLiteral("copy")).trimmed().toLower();
         port.romFolders = jsonStringList(object.value(QStringLiteral("romFolders")));
         port.romExtensions = jsonStringList(object.value(QStringLiteral("romExtensions")));
+        port.romNameHints = jsonStringList(object.value(QStringLiteral("romNameHints")));
         port.validationArguments = jsonStringList(
             object.value(QStringLiteral("validationArguments")));
         port.launchArguments = jsonStringList(object.value(QStringLiteral("launchArguments")));
@@ -402,17 +417,20 @@ QList<GamePortDefinition> GamePortCatalog::load(const QString &appRoot,
 
             bool algorithmOk = false;
             hashAlgorithm(requirement.hashAlgorithm, &algorithmOk);
-            if (safeExecutableName(requirement.fileName) && algorithmOk
-                && !requirement.hashHex.isEmpty()) {
+            if (safeExecutableName(requirement.fileName)
+                && (port.romValidation == QLatin1String("name")
+                    || (algorithmOk && !requirement.hashHex.isEmpty()))) {
                 port.romRequirements.append(requirement);
             }
         }
 
         const bool validValidation = port.romValidation == QLatin1String("hash")
-            || port.romValidation == QLatin1String("engine");
+            || port.romValidation == QLatin1String("engine")
+            || port.romValidation == QLatin1String("name");
         const bool validAccess = port.romAccess == QLatin1String("copy")
             || port.romAccess == QLatin1String("direct");
         const bool requirementsComplete = port.romValidation == QLatin1String("engine")
+            || (port.romValidation == QLatin1String("name") && !port.romNameHints.isEmpty())
             || !port.romRequirements.isEmpty();
         const bool validationCommandComplete = port.romValidation != QLatin1String("engine")
             || !port.validationArguments.isEmpty();
@@ -609,7 +627,8 @@ bool GamePortCatalog::splitLibraryPath(const QStringList &folderNames,
 }
 
 QStringList GamePortCatalog::findRomCandidates(const GamePortDefinition &port,
-                                               const QString &gamesRoot)
+                                               const QString &gamesRoot,
+                                               const GamePortCancelCheck &cancelled)
 {
     QStringList result;
     for (const QString &matchingRoot : findLibraryFolders(
@@ -617,13 +636,28 @@ QStringList GamePortCatalog::findRomCandidates(const GamePortDefinition &port,
         QDirIterator iterator(matchingRoot, QDir::Files | QDir::NoSymLinks,
                               QDirIterator::Subdirectories);
         while (iterator.hasNext()) {
+            if (cancelled && cancelled()) return {};
             const QString path = iterator.next();
             if (extensionMatches(port, path))
                 result.append(QFileInfo(path).absoluteFilePath());
         }
     }
     result.removeDuplicates();
-    result.sort(Qt::CaseInsensitive);
+    std::sort(result.begin(), result.end(), [&port](const QString &left,
+                                                    const QString &right) {
+        const auto isHinted = [&port](const QString &path) {
+            const QString fileName = QFileInfo(path).fileName();
+            return std::any_of(port.romNameHints.cbegin(), port.romNameHints.cend(),
+                               [&fileName](const QString &hint) {
+                return fileName.contains(hint, Qt::CaseInsensitive);
+            });
+        };
+        const bool leftHinted = isHinted(left);
+        const bool rightHinted = isHinted(right);
+        if (leftHinted != rightHinted)
+            return leftHinted;
+        return QString::compare(left, right, Qt::CaseInsensitive) < 0;
+    });
     return result;
 }
 
@@ -635,17 +669,51 @@ bool GamePortCatalog::remotePathCanProvideRom(const GamePortDefinition &port,
         && extensionMatches(port, normalized);
 }
 
+bool GamePortCatalog::matchesRomFileName(const GamePortDefinition &port, const QString &path,
+                                         QString *stagedFileName)
+{
+    if (!extensionMatches(port, path)) return false;
+    const QFileInfo info(path);
+    if (info.fileName().startsWith(QLatin1Char('.'))) return false;
+    const auto normalized = [](QString name) {
+        return name.toLower().remove(QRegularExpression(QStringLiteral("[^a-z0-9]")));
+    };
+    const QString name = normalized(info.fileName());
+    bool match = false;
+    for (const auto &requirement : port.romRequirements) {
+        if (info.fileName().compare(requirement.fileName, Qt::CaseInsensitive) == 0) {
+            match = true;
+            break;
+        }
+    }
+    for (const QString &hint : port.romNameHints) {
+        const QString key = normalized(hint);
+        if (!key.isEmpty() && name.contains(key)) { match = true; break; }
+    }
+    if (!match) return false;
+    if (stagedFileName)
+        *stagedFileName = port.romRequirements.isEmpty()
+            ? info.fileName() : port.romRequirements.first().fileName;
+    return true;
+}
+
 bool GamePortCatalog::romMatches(const GamePortDefinition &port,
                                  const QString &path,
                                  QString *stagedFileName,
                                  QHash<QString, QByteArray> *hashCache,
                                  const QString &enginePath,
-                                 QString *validationError)
+                                 QString *validationError,
+                                 const GamePortCancelCheck &cancelled)
 {
+    if (cancelled && cancelled()) return false;
     const QFileInfo info(path);
     if (!info.isFile() || !info.isReadable() || info.size() <= 0
         || !extensionMatches(port, path))
         return false;
+
+    // Filename discovery never opens the ROM or starts a preflight process.
+    if (port.romValidation == QLatin1String("name"))
+        return matchesRomFileName(port, path, stagedFileName);
 
     QHash<QString, QByteArray> localHashCache;
     QHash<QString, QByteArray> *cache = hashCache ? hashCache : &localHashCache;
@@ -667,8 +735,9 @@ bool GamePortCatalog::romMatches(const GamePortDefinition &port,
         auto cachedResult = cache->constFind(cacheKey);
         if (cachedResult == cache->constEnd()) {
             const QByteArray result = engineValidatesRom(
-                port, enginePath, info, validationError)
+                port, enginePath, info, validationError, cancelled)
                 ? QByteArrayLiteral("match") : QByteArrayLiteral("miss");
+            if (cancelled && cancelled()) return false;
             cachedResult = cache->insert(cacheKey, result);
         }
         if (cachedResult.value() != QByteArrayLiteral("match"))
@@ -689,7 +758,9 @@ bool GamePortCatalog::romMatches(const GamePortDefinition &port,
         const QString cacheKey = fileHashCacheKey(info, requirement.hashAlgorithm);
         auto cachedHash = cache->constFind(cacheKey);
         if (cachedHash == cache->constEnd()) {
-            cachedHash = cache->insert(cacheKey, fileHash(path, algorithm));
+            const QByteArray value = fileHash(path, algorithm, cancelled);
+            if (cancelled && cancelled()) return false;
+            cachedHash = cache->insert(cacheKey, value);
         }
         if (cachedHash.value() == requirement.hashHex) {
             if (stagedFileName)
@@ -738,12 +809,15 @@ bool GamePortCatalog::stageRom(const GamePortDefinition &port,
                                const QString &dataRoot,
                                QString *stagedPath,
                                QString *error,
-                               const QString &enginePath)
+                               const QString &enginePath,
+                               const GamePortCancelCheck &cancelled,
+                               const RomCache::Progress &progress,
+                               qint64 cacheLimitBytes)
 {
     QString fileName;
     QString validationError;
     if (!romMatches(port, sourcePath, &fileName, nullptr, enginePath,
-                    &validationError)) {
+                    &validationError, cancelled)) {
         if (error)
             *error = validationError.isEmpty()
                 ? QStringLiteral("THE SELECTED ROM IS NOT A SUPPORTED ORIGINAL DUMP")
@@ -770,45 +844,13 @@ bool GamePortCatalog::stageRom(const GamePortDefinition &port,
         return false;
     }
 
-    QDir().mkpath(QFileInfo(destination).absolutePath());
-    if (QFileInfo(sourcePath).canonicalFilePath() == QFileInfo(destination).canonicalFilePath()
-        || (QFileInfo(destination).isFile() && romMatches(port, destination))) {
-        if (stagedPath)
-            *stagedPath = destination;
-        return true;
-    }
-
-    QFile source(sourcePath);
-    QSaveFile output(destination);
-    if (!source.open(QIODevice::ReadOnly) || !output.open(QIODevice::WriteOnly)) {
-        if (error)
-            *error = QStringLiteral("COULD NOT OPEN THE PORT ROM CACHE");
+    RomCache cache(dataRoot, cacheLimitBytes);
+    if (!cache.copy(sourcePath, destination, {sourcePath}, error, cancelled, progress))
         return false;
-    }
-    while (!source.atEnd()) {
-        const QByteArray block = source.read(1024 * 1024);
-        if (block.isEmpty() && source.error() != QFile::NoError) {
-            output.cancelWriting();
-            if (error)
-                *error = QStringLiteral("COULD NOT READ THE PORT ROM");
-            return false;
-        }
-        if (output.write(block) != block.size()) {
-            output.cancelWriting();
-            if (error)
-                *error = QStringLiteral("COULD NOT CACHE THE PORT ROM");
-            return false;
-        }
-    }
-    if (!output.commit() || !romMatches(port, destination)) {
-        QFile::remove(destination);
-        if (error)
-            *error = QStringLiteral("PORT ROM VALIDATION FAILED AFTER COPYING");
+    if (!romMatches(port, destination, nullptr, nullptr, enginePath, error, cancelled))
         return false;
-    }
     QFile::setPermissions(destination, QFile::ReadOwner | QFile::WriteOwner);
-    if (stagedPath)
-        *stagedPath = destination;
+    if (stagedPath) *stagedPath = destination;
     return true;
 }
 

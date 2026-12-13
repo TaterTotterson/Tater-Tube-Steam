@@ -20,7 +20,69 @@ private slots:
     void indexesFlatAndManufacturerFoldersOncePerRefresh();
     void bundledPortsSupportFlatAndGroupedLibraries();
     void detectsCompositeDisplayModes();
+    void filenameMatchingSkipsHashesAndEngineValidation();
+    void cancelledStagingDoesNotCreateACachedRom();
 };
+
+void GamePortCatalogTest::filenameMatchingSkipsHashesAndEngineValidation()
+{
+    QTemporaryDir temporary;
+    const QString path = temporary.filePath(QStringLiteral("Super_Mario_64 (USA).z64"));
+    QFile file(path); QVERIFY(file.open(QIODevice::WriteOnly)); file.write("filename-only fixture"); file.close();
+    GamePortDefinition port;
+    port.id = QStringLiteral("fixture");
+    port.romValidation = QStringLiteral("name");
+    port.romExtensions = {QStringLiteral("z64")};
+    port.romNameHints = {QStringLiteral("super mario 64")};
+    // Deliberately incompatible hash and size must not be consulted.
+    port.romRequirements = {{QStringLiteral("fixture"), QStringLiteral("baserom.us.z64"),
+                            QStringLiteral("md5"), QByteArray(32, '0'), 123456}};
+    QHash<QString, QByteArray> hashes;
+    QString stagedName;
+    QVERIFY(GamePortCatalog::romMatches(port, path, &stagedName, &hashes));
+    QVERIFY(hashes.isEmpty());
+    QCOMPARE(stagedName, QStringLiteral("baserom.us.z64"));
+    QString staged, error;
+    QVERIFY2(GamePortCatalog::stageRom(port, path, temporary.filePath("data"), &staged, &error), qPrintable(error));
+    QFile output(staged); QVERIFY(output.open(QIODevice::ReadOnly)); QCOMPARE(output.readAll(), QByteArray("filename-only fixture"));
+    QVERIFY(GamePortCatalog::romMatches(port, staged));
+    // Launching an already staged port must refresh its last-played order too.
+    QVERIFY(GamePortCatalog::stageRom(port, staged, temporary.filePath("data"), &staged, &error));
+    QFile index(temporary.filePath("data/rom-cache-index.json"));
+    QVERIFY(index.open(QIODevice::ReadOnly));
+    QVERIFY(QJsonDocument::fromJson(index.readAll()).object().value("serial").toDouble() >= 2);
+    const QString unrelated = temporary.filePath(QStringLiteral("Other Game.z64"));
+    QVERIFY(QFile::copy(path, unrelated));
+    QVERIFY(!GamePortCatalog::romMatches(port, unrelated));
+    // No preflight process is required, including for disc images.
+    port.romAccess = QStringLiteral("direct");
+    port.romExtensions = {QStringLiteral("iso")};
+    port.romNameHints = {QStringLiteral("twilight princess")};
+    port.romRequirements.clear();
+    const QString disc = temporary.filePath(QStringLiteral("Twilight Princess (USA).iso"));
+    QVERIFY(QFile::copy(path, disc));
+    QVERIFY(GamePortCatalog::romMatches(port, disc, nullptr, &hashes, QStringLiteral("/missing/validator")));
+    QVERIFY(hashes.isEmpty());
+    QVERIFY(GamePortCatalog::matchesRomFileName(port, QStringLiteral("Nintendo/GameCube/Twilight_Princess.iso")));
+    QVERIFY(!GamePortCatalog::matchesRomFileName(port, QStringLiteral("Nintendo/GameCube/._Twilight_Princess.iso")));
+    QVERIFY(!GamePortCatalog::matchesRomFileName(port, QStringLiteral("Nintendo/GameCube/Other.iso")));
+}
+
+void GamePortCatalogTest::cancelledStagingDoesNotCreateACachedRom()
+{
+    QTemporaryDir temporary;
+    const QString path = temporary.filePath(QStringLiteral("Super Mario 64.z64"));
+    QFile file(path); QVERIFY(file.open(QIODevice::WriteOnly)); file.write(QByteArray(2 * 1024 * 1024, 'x')); file.close();
+    GamePortDefinition port;
+    port.id = QStringLiteral("fixture"); port.romValidation = QStringLiteral("name");
+    port.romExtensions = {QStringLiteral("z64")}; port.romNameHints = {QStringLiteral("super mario 64")};
+    QString staged, error;
+    int checks = 0;
+    QVERIFY(!GamePortCatalog::stageRom(port, path, temporary.filePath("data"), &staged, &error, {}, [&checks] { return ++checks >= 3; }));
+    QCOMPARE(checks, 3);
+    QVERIFY(staged.isEmpty());
+    QVERIFY(!QFile::exists(temporary.filePath("data/ports/fixture/user/Super Mario 64.z64")));
+}
 
 void GamePortCatalogTest::discoversValidatesAndStagesPort()
 {
@@ -183,6 +245,12 @@ void GamePortCatalogTest::streamsEngineValidatedDiscWithoutCopying()
     QVERIFY(disc.open(QIODevice::WriteOnly));
     QCOMPARE(disc.write("engine-validated-disc"), qint64(21));
     disc.close();
+    const QString unrelatedDiscPath = QDir(gamesRoot).filePath(
+        QStringLiteral("Nintendo/GameCube/iso/AAAA Unrelated Game.rvz"));
+    QFile unrelatedDisc(unrelatedDiscPath);
+    QVERIFY(unrelatedDisc.open(QIODevice::WriteOnly));
+    QCOMPARE(unrelatedDisc.write("unrelated-disc"), qint64(14));
+    unrelatedDisc.close();
 
     QJsonObject executableMap;
     executableMap.insert(GamePortCatalog::currentPlatformKey(),
@@ -196,6 +264,7 @@ void GamePortCatalogTest::streamsEngineValidatedDiscWithoutCopying()
         {QStringLiteral("romAccess"), QStringLiteral("direct")},
         {QStringLiteral("romFolders"), QJsonArray{QStringLiteral("GameCube")}},
         {QStringLiteral("romExtensions"), QJsonArray{QStringLiteral("rvz")}},
+        {QStringLiteral("romNameHints"), QJsonArray{QStringLiteral("twilight princess")}},
         {QStringLiteral("executables"), executableMap},
         {QStringLiteral("validationArguments"), QJsonArray{
              QStringLiteral("--validate"), QStringLiteral("{romPath}")}},
@@ -217,7 +286,7 @@ void GamePortCatalogTest::streamsEngineValidatedDiscWithoutCopying()
     QCOMPARE(port.romAccess, QStringLiteral("direct"));
 
     const QStringList candidates = GamePortCatalog::findRomCandidates(port, gamesRoot);
-    QCOMPARE(candidates, QStringList{discPath});
+    QCOMPARE(candidates, QStringList({discPath, unrelatedDiscPath}));
     QString matchedFolder;
     QString contentPath;
     QVERIFY(GamePortCatalog::splitLibraryPath(
@@ -357,6 +426,8 @@ void GamePortCatalogTest::bundledPortsSupportFlatAndGroupedLibraries()
     QCOMPARE(ports.size(), 6);
 
     for (const GamePortDefinition &port : ports) {
+        QCOMPARE(port.romValidation, QStringLiteral("name"));
+        QVERIFY(!port.romNameHints.isEmpty());
         const bool gameCube = port.id == QLatin1String("dusklight");
         const QString expectedFlat = gameCube ? flatGameCube : flatN64;
         const QString expectedGrouped = gameCube ? groupedGameCube : groupedN64;

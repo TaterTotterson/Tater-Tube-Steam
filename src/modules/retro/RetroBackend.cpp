@@ -7,6 +7,7 @@
 #include <QDateTime>
 #include <QDir>
 #include <QDirIterator>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
 #include <QGuiApplication>
@@ -20,6 +21,7 @@
 #include <QScreen>
 #include <QSettings>
 #include <QStandardPaths>
+#include <QStorageInfo>
 #include <QTextStream>
 #include <QTimer>
 #include <QUrl>
@@ -52,7 +54,7 @@ constexpr const char *kPortRomHashCacheFile = "port-rom-hashes.json";
 constexpr const char *kRetroNasVirtualPrefix = "retronas-cache:/";
 constexpr const char *kPortsSystemId = "ports";
 constexpr const char *kRemotePortSystemPrefix = "port:";
-constexpr int kGameCacheVersion = 8;
+constexpr int kGameCacheVersion = 10;
 constexpr qsizetype kMaximumGamePortOutputBytes = 64 * 1024;
 
 void appendGamePortOutput(QByteArray *output, const QByteArray &chunk)
@@ -377,6 +379,14 @@ RetroBackend::RetroBackend(const QString &appRoot, const QString &dataRoot, QObj
     , m_appRoot(appRoot)
     , m_dataRoot(dataRoot)
 {
+    RomCache romCache(m_dataRoot);
+    for (const auto &port : GamePortCatalog::load(m_appRoot)) {
+        if (port.romAccess == QLatin1String("direct")) continue;
+        for (const auto &rom : port.romRequirements) {
+            const QString path = GamePortCatalog::stagedRomPath(m_dataRoot, port, rom.fileName);
+            if (QFileInfo(path).isFile()) romCache.touch(path, nullptr, true);
+        }
+    }
     QDir().mkpath(m_dataRoot + "/retroarch");
     QDir().mkpath(mountPoint());
 }
@@ -384,6 +394,11 @@ RetroBackend::RetroBackend(const QString &appRoot, const QString &dataRoot, QObj
 RetroBackend::~RetroBackend()
 {
     stop_game();
+    if (m_portPreparationWatcher) {
+        m_portPreparationWatcher->waitForFinished();
+        delete m_portPreparationWatcher;
+        m_portPreparationWatcher = nullptr;
+    }
     if (m_gameCacheWatcher) {
         m_gameCacheWatcher->cancel();
         m_gameCacheWatcher->waitForFinished();
@@ -409,7 +424,9 @@ RetroBackend::~RetroBackend()
 
 bool RetroBackend::isRunning() const
 {
-    return m_process && m_process->state() != QProcess::NotRunning;
+    return !m_pendingRemotePrimaryPath.isEmpty()
+        || (m_portPreparationWatcher && m_portPreparationCancelled && !m_portPreparationCancelled->load())
+        || (m_process && m_process->state() != QProcess::NotRunning);
 }
 
 QVariantMap RetroBackend::moduleConfig() const
@@ -705,6 +722,7 @@ bool RetroBackend::buildDesktopRetroNasCatalog(QString *errorOut) const
     cache[QStringLiteral("gamesRoot")] = gameCacheRootKey();
     cache[QStringLiteral("portManifestKey")] = gamePortManifestKey();
     cache[QStringLiteral("sourceMode")] = QStringLiteral("rclone-copy-cache");
+    cache[QStringLiteral("remoteFiles")] = remoteFiles;
     cache[QStringLiteral("systems")] = systems;
     cache[QStringLiteral("games")] = cachedGames;
     if (!saveGameCache(cache)) {
@@ -1264,14 +1282,20 @@ QVariantList RetroBackend::remotePortGames(const QVariantList &remoteFiles) cons
             const QVariantMap remoteFile = value.toMap();
             const QString relativePath = remoteFile.value(QStringLiteral("path")).toString();
             const qint64 size = remoteFile.value(QStringLiteral("size"), -1).toLongLong();
-            bool supportedSize = false;
-            for (const GamePortRomRequirement &requirement : port.romRequirements) {
-                if (requirement.size < 0 || size < 0 || requirement.size == size) {
-                    supportedSize = true;
-                    break;
+            const bool filenameOnly = port.romValidation == QLatin1String("name");
+            bool candidateMatches = false;
+            if (filenameOnly) {
+                candidateMatches = size != 0
+                    && GamePortCatalog::matchesRomFileName(port, relativePath);
+            } else {
+                for (const GamePortRomRequirement &requirement : port.romRequirements) {
+                    if (requirement.size < 0 || size < 0 || requirement.size == size) {
+                        candidateMatches = true;
+                        break;
+                    }
                 }
             }
-            if (supportedSize
+            if (candidateMatches
                 && GamePortCatalog::remotePathCanProvideRom(port, relativePath)) {
                 candidates.append(relativePath);
             }
@@ -1326,7 +1350,8 @@ QVariantList RetroBackend::remotePortGames(const QVariantList &remoteFiles) cons
                     ? QStringLiteral("READY")
                     : QStringLiteral("UNSUPPORTED ROM");
             } else {
-                status = QStringLiteral("READY TO VALIDATE");
+                status = port.romValidation == QLatin1String("name")
+                    ? QStringLiteral("READY TO DOWNLOAD") : QStringLiteral("READY TO VALIDATE");
             }
             const QString title = candidates.size() > 1
                 ? QStringLiteral("%1 — %2").arg(port.title, QFileInfo(relativePath).fileName())
@@ -1487,6 +1512,13 @@ bool RetroBackend::saveGameCache(const QVariantMap &cache) const
 
 QVariantMap RetroBackend::buildGameCache() const
 {
+    QElapsedTimer elapsed;
+    elapsed.start();
+    const auto progress = [this](const QString &message) {
+        auto *self = const_cast<RetroBackend *>(this);
+        QMetaObject::invokeMethod(self, [self, message]() { emit self->libraryScanProgress(message); }, Qt::QueuedConnection);
+    };
+    progress(QStringLiteral("READING GAME FOLDERS..."));
     GamePortCatalog::refreshLibraryFolderIndex(gamesRoot());
 
     QVariantMap cache;
@@ -1500,6 +1532,7 @@ QVariantMap RetroBackend::buildGameCache() const
 
     if (QDir(gamesRoot()).exists()) {
         for (const SystemDef &def : systemDefinitions()) {
+            progress(QStringLiteral("READING %1...").arg(def.label.toUpper()));
             const QString core = corePath(def);
             if (core.isEmpty())
                 continue;
@@ -1524,12 +1557,13 @@ QVariantMap RetroBackend::buildGameCache() const
         }
     }
 
+    progress(QStringLiteral("MATCHING PORT FILENAMES..."));
     appendPortsToCache(&systems, &gamesBySystem, localPortGames());
 
     cache[QStringLiteral("systems")] = systems;
     cache[QStringLiteral("games")] = gamesBySystem;
     saveGameCache(cache);
-    qInfo("[RetroBackend] cached %d game system(s)", int(systems.size()));
+    qInfo("[RetroBackend] cached %d game system(s) in %lld ms", int(systems.size()), elapsed.elapsed());
     return cache;
 }
 
@@ -1766,10 +1800,8 @@ void RetroBackend::mount_retronas(const QString &host,
             mountPoint(),
             QStringLiteral("--config"), rcloneConfigPath(),
             QStringLiteral("--read-only"),
-            QStringLiteral("--vfs-cache-mode"), QStringLiteral("full"),
+            QStringLiteral("--vfs-cache-mode"), QStringLiteral("off"),
             QStringLiteral("--cache-dir"), cachePath,
-            QStringLiteral("--vfs-cache-max-age"), QStringLiteral("168h"),
-            QStringLiteral("--vfs-cache-max-size"), QStringLiteral("20G"),
             QStringLiteral("--dir-cache-time"), QStringLiteral("5m"),
             QStringLiteral("--attr-timeout"), QStringLiteral("1s"),
             QStringLiteral("--daemon"),
@@ -2112,41 +2144,25 @@ void RetroBackend::seedBundledRetroarchSystemFiles(
     }
 }
 
-void RetroBackend::pruneDesktopRetroNasDownloadCache() const
+bool RetroBackend::pruneDesktopRetroNasDownloadCache(QString *error) const
 {
-#if defined(TATER_TUBE_STEAM_BUILD) && defined(Q_OS_LINUX)
-    constexpr qint64 maxBytes = 20LL * 1024LL * 1024LL * 1024LL;
-    constexpr qint64 targetBytes = 18LL * 1024LL * 1024LL * 1024LL;
-    const QString root = QDir(m_dataRoot).absoluteFilePath(
-        QStringLiteral("retronas-download-cache"));
-    if (!QDir(root).exists())
-        return;
-
+    RomCache cache(m_dataRoot, RomCache::configuredLimit(setting(QStringLiteral("rom_cache_limit"))));
+    // Adopt older app-owned downloads without changing an existing last-played order.
     QList<QFileInfo> files;
-    qint64 totalBytes = 0;
-    QDirIterator it(root, QDir::Files | QDir::NoSymLinks,
-                    QDirIterator::Subdirectories);
+    const QString root = QDir(m_dataRoot).filePath("retronas-download-cache");
+    QDirIterator it(root, QDir::Files | QDir::NoSymLinks, QDirIterator::Subdirectories);
     while (it.hasNext()) {
         it.next();
-        const QFileInfo info = it.fileInfo();
-        files.append(info);
-        totalBytes += info.size();
+        if (it.filePath().endsWith(".tater-download")) {
+            QFile::remove(it.filePath()); // Orphan left by power loss; no transfer is active here.
+        } else if (!it.fileInfo().fileName().startsWith('.')) {
+            files.append(it.fileInfo());
+        }
     }
-    if (totalBytes <= maxBytes)
-        return;
-
-    std::sort(files.begin(), files.end(), [](const QFileInfo &left,
-                                             const QFileInfo &right) {
-        return left.lastModified() < right.lastModified();
-    });
-    for (const QFileInfo &info : files) {
-        if (totalBytes <= targetBytes)
-            break;
-        const qint64 size = info.size();
-        if (QFile::remove(info.absoluteFilePath()))
-            totalBytes -= size;
-    }
-#endif
+    std::sort(files.begin(), files.end(), [](const auto &a, const auto &b) { return a.lastModified() < b.lastModified(); });
+    for (const auto &file : files)
+        if (!cache.touch(file.absoluteFilePath(), error, true)) return false;
+    return true;
 }
 
 void RetroBackend::queueDesktopRetroNasCompanions(const QString &relativePath,
@@ -2211,13 +2227,21 @@ void RetroBackend::startDesktopRetroNasDownload(const QString &systemId,
     }
 
     stop_game();
-    pruneDesktopRetroNasDownloadCache();
+    QString cacheError;
+    if (!pruneDesktopRetroNasDownloadCache(&cacheError)) {
+        emit errorOccurred(cacheError);
+        return;
+    }
     m_pendingRemoteSystemId = systemId;
     m_pendingRemotePrimaryPath = clean;
     m_activeRemoteTransferPath.clear();
     m_retroNasTransferQueue = {clean};
     m_retroNasQueuedPaths = {clean};
-    startNextDesktopRetroNasDownload();
+    emit runningChanged(true);
+    emit gamePreparing(cleanGameTitle(QFileInfo(clean).fileName()));
+    emit downloadProgress(0, 0, 0);
+    // A synchronous cancellation from the preparation screen must win.
+    if (!m_pendingRemotePrimaryPath.isEmpty()) startNextDesktopRetroNasDownload();
 #else
     Q_UNUSED(systemId)
     Q_UNUSED(relativePath)
@@ -2245,13 +2269,45 @@ void RetroBackend::startNextDesktopRetroNasDownload()
                                       QStringLiteral("INVALID RETRONAS CACHE PATH"));
         return;
     }
-    QDir().mkpath(QFileInfo(localPath).absolutePath());
-
-    if (QFileInfo(localPath).isFile() && QFileInfo(localPath).size() > 0) {
+    qint64 expectedSize = -1;
+    for (const auto &entry : loadGameCache().value("remoteFiles").toList()) {
+        const auto file = entry.toMap();
+        if (file.value("path").toString() == relativePath) {
+            expectedSize = file.value("size", -1).toLongLong();
+            break;
+        }
+    }
+    if (expectedSize < 0) {
+        finishDesktopRetroNasDownload(false, QStringLiteral("REFRESH THE GAME LIST TO READ ROM SIZES BEFORE DOWNLOADING"));
+        return;
+    }
+    RomCache cache(m_dataRoot, RomCache::configuredLimit(setting(QStringLiteral("rom_cache_limit"))));
+    QString cacheError;
+    if (!cache.canStore(localPath) || !cache.canStore(localPath + QStringLiteral(".tater-download"))) {
+        finishDesktopRetroNasDownload(false, QStringLiteral("INVALID RETRONAS CACHE PATH"));
+        return;
+    }
+    if (QFileInfo(localPath).isFile() && QFileInfo(localPath).size() == expectedSize) {
+        if (!cache.touch(localPath, &cacheError)) {
+            finishDesktopRetroNasDownload(false, cacheError);
+            return;
+        }
         queueDesktopRetroNasCompanions(relativePath, localPath);
         QTimer::singleShot(0, this, &RetroBackend::startNextDesktopRetroNasDownload);
         return;
     }
+    QStringList protectedPaths;
+    for (const auto &path : m_retroNasQueuedPaths)
+        protectedPaths.append(QDir(desktopRetroNasDownloadRoot()).filePath(path));
+    if (!cache.makeRoom(expectedSize, protectedPaths, &cacheError)) {
+        finishDesktopRetroNasDownload(false, cacheError);
+        return;
+    }
+    QDir().mkpath(QFileInfo(localPath).absolutePath());
+    // rclone writes to a disposable path; only a complete transfer becomes playable.
+    const QString partial = localPath + QStringLiteral(".tater-download");
+    QFile::remove(partial);
+    m_remotePartialPath = partial;
 
     const QString source = desktopRetroNasRemoteRoot()
         + QLatin1Char('/') + relativePath;
@@ -2261,7 +2317,7 @@ void RetroBackend::startNextDesktopRetroNasDownload()
     connect(m_retroNasTransferProcess,
             QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
             this,
-            [this, relativePath, localPath](int exitCode,
+            [this, relativePath, localPath, partial, expectedSize](int exitCode,
                                             QProcess::ExitStatus exitStatus) {
         QProcess *finished = m_retroNasTransferProcess;
         const QString output = finished
@@ -2273,7 +2329,7 @@ void RetroBackend::startNextDesktopRetroNasDownload()
         m_activeRemoteTransferPath.clear();
 
         if (exitStatus != QProcess::NormalExit || exitCode != 0
-            || !QFileInfo(localPath).isFile()) {
+            || !QFileInfo(partial).isFile() || QFileInfo(partial).size() != expectedSize) {
             QString error = output;
             if (error.size() > 400)
                 error = error.right(400);
@@ -2285,14 +2341,53 @@ void RetroBackend::startNextDesktopRetroNasDownload()
             return;
         }
 
+        QFile::remove(localPath);
+        if (!QFile::rename(partial, localPath)) {
+            finishDesktopRetroNasDownload(false, QStringLiteral("COULD NOT SAVE ROM DOWNLOAD"));
+            return;
+        }
+        m_remotePartialPath.clear();
+        QString cacheError;
+        if (!RomCache(m_dataRoot).touch(localPath, &cacheError)) {
+            QFile::remove(localPath);
+            finishDesktopRetroNasDownload(false, cacheError);
+            return;
+        }
+        emit downloadProgress(expectedSize, expectedSize, 0);
         queueDesktopRetroNasCompanions(relativePath, localPath);
         startNextDesktopRetroNasDownload();
     });
 
+    auto *transfer = m_retroNasTransferProcess;
+    auto timer = std::make_shared<QElapsedTimer>();
+    timer->start();
+    auto *progressTimer = new QTimer(transfer);
+    progressTimer->setInterval(200);
+    connect(progressTimer, &QTimer::timeout, this, [=, this]() {
+        if (m_retroNasTransferProcess != transfer) return;
+        const qint64 bytes = QFileInfo(partial).size();
+        emit downloadProgress(bytes, expectedSize, bytes * 1000.0 / std::max(qint64(1), timer->elapsed()));
+        if (m_retroNasTransferProcess != transfer) return;
+        QStorageInfo storage(m_dataRoot);
+        if (storage.bytesAvailable() < RomCache(m_dataRoot).reserveBytes() || bytes > expectedSize) {
+            transfer->disconnect(this);
+            transfer->kill();
+            transfer->waitForFinished(1000);
+            transfer->deleteLater();
+            m_retroNasTransferProcess = nullptr;
+            finishDesktopRetroNasDownload(false, QStringLiteral("DOWNLOAD STOPPED TO PROTECT FREE STORAGE"));
+        }
+    });
+    progressTimer->start();
+    emit downloadProgress(0, expectedSize, 0);
+    if (m_retroNasTransferProcess != transfer) return;
     m_retroNasTransferProcess->start(rclonePath(), {
         QStringLiteral("copyto"),
         source,
-        localPath,
+        partial,
+        QStringLiteral("--inplace"),
+        QStringLiteral("--size-only"),
+        QStringLiteral("--ignore-checksum"),
         QStringLiteral("--config"), rcloneConfigPath(),
         QStringLiteral("--no-traverse"),
         QStringLiteral("--retries"), QStringLiteral("3"),
@@ -2316,6 +2411,20 @@ void RetroBackend::startNextDesktopRetroNasDownload()
 void RetroBackend::finishDesktopRetroNasDownload(bool ok, const QString &error)
 {
 #if defined(TATER_TUBE_STEAM_BUILD) && defined(Q_OS_LINUX)
+    if (ok) {
+        QStringList protectedPaths;
+        for (const auto &path : m_retroNasQueuedPaths)
+            protectedPaths.append(QDir(desktopRetroNasDownloadRoot()).filePath(path));
+        QString cacheError;
+        if (!RomCache(m_dataRoot, RomCache::configuredLimit(setting(QStringLiteral("rom_cache_limit"))))
+                .makeRoom(0, protectedPaths, &cacheError)) {
+            finishDesktopRetroNasDownload(false, cacheError);
+            return;
+        }
+    }
+    QFile::remove(m_remotePartialPath);
+    m_remotePartialPath.clear();
+    emit runningChanged(false);
     const QString systemId = m_pendingRemoteSystemId;
     const QString primaryPath = m_pendingRemotePrimaryPath;
     m_retroNasTransferQueue.clear();
@@ -2365,7 +2474,7 @@ void RetroBackend::launch_game(const QString &systemId, const QString &path)
     launchLocalGame(systemId, path);
 }
 
-void RetroBackend::launchLocalGame(const QString &systemId, const QString &path)
+void RetroBackend::launchLocalGame(const QString &systemId, const QString &path, bool prepared)
 {
     const SystemDef *def = systemById(systemId);
     if (!def) {
@@ -2386,8 +2495,9 @@ void RetroBackend::launchLocalGame(const QString &systemId, const QString &path)
     }
 
     const QString sysDir = systemDirectory(*def);
-    const bool cachedRemoteGame = desktopRetroNasCacheMode()
-        && lexicalPathIsInside(path, desktopRetroNasDownloadRoot());
+    const bool cachedRemoteGame = (prepared && pathIsInside(path, QDir(m_dataRoot).filePath("rom-cache/files")))
+        || (desktopRetroNasCacheMode()
+        && lexicalPathIsInside(path, desktopRetroNasDownloadRoot()));
     if (!cachedRemoteGame && (sysDir.isEmpty() || !pathIsInside(path, sysDir))) {
         emit errorOccurred(QStringLiteral("ROM PATH IS NOT IN THE SYSTEM FOLDER"));
         return;
@@ -2399,6 +2509,11 @@ void RetroBackend::launchLocalGame(const QString &systemId, const QString &path)
         return;
     }
 
+    if (!prepared && setting(QStringLiteral("local_path")).isEmpty()
+        && pathIsInside(path, mountPoint())) {
+        prepareLibraryGame(systemId, path);
+        return;
+    }
     stop_game();
 
     const QString cfgPath = writeRetroarchConfig();
@@ -2469,7 +2584,113 @@ void RetroBackend::launch_port(const QString &portId, const QString &romPath)
     launchLocalPort(portId, romPath);
 }
 
-void RetroBackend::launchLocalPort(const QString &portId, const QString &romPath)
+RomCache::Progress RetroBackend::preparationProgress(const std::shared_ptr<std::atomic_bool> &cancelled)
+{
+    auto timer = std::make_shared<QElapsedTimer>();
+    auto last = std::make_shared<qint64>(-100);
+    timer->start();
+    return [this, cancelled, timer, last](qint64 received, qint64 total) {
+        const qint64 elapsed = timer->elapsed();
+        if (cancelled->load() || (received != total && elapsed - *last < 100)) return;
+        *last = elapsed;
+        const double speed = received * 1000.0 / std::max(qint64(1), elapsed);
+        QMetaObject::invokeMethod(this, [this, cancelled, received, total, speed]() {
+            if (!cancelled->load()) emit downloadProgress(received, total, speed);
+        }, Qt::QueuedConnection);
+    };
+}
+
+void RetroBackend::prepareLibraryGame(const QString &systemId, const QString &path)
+{
+    if (m_portPreparationWatcher) {
+        emit errorOccurred(QStringLiteral("THE PREVIOUS DOWNLOAD IS STILL CLOSING"));
+        return;
+    }
+    stop_game();
+    const QString sourceRoot = gamesRoot();
+    const QString sourceIdentity = setting(QStringLiteral("retronas_host")) + QLatin1Char('/')
+        + setting(QStringLiteral("retronas_share")) + QLatin1Char('/') + setting(QStringLiteral("retronas_path"));
+    const QString dataRoot = m_dataRoot;
+    const qint64 limit = RomCache::configuredLimit(setting(QStringLiteral("rom_cache_limit")));
+    auto cancelled = std::make_shared<std::atomic_bool>(false);
+    m_portPreparationCancelled = cancelled;
+    auto *watcher = new QFutureWatcher<QVariantMap>(this);
+    m_portPreparationWatcher = watcher;
+    const auto progress = preparationProgress(cancelled);
+    connect(watcher, &QFutureWatcher<QVariantMap>::finished, this, [this, watcher, cancelled, systemId]() {
+        const auto result = watcher->result();
+        m_portPreparationWatcher = nullptr;
+        watcher->deleteLater();
+        emit runningChanged(false);
+        if (cancelled->load()) return;
+        if (!result.value("ok").toBool()) {
+            emit errorOccurred(result.value("error").toString());
+            return;
+        }
+        launchLocalGame(systemId, result.value("path").toString(), true);
+    });
+    emit runningChanged(true);
+    emit gamePreparing(cleanGameTitle(QFileInfo(path).fileName()));
+    emit downloadProgress(0, 0, 0);
+    watcher->setFuture(QtConcurrent::run([=]() {
+        RomCache cache(dataRoot, limit);
+        QString staged, error;
+        const bool ok = cache.stageLibraryGame(sourceRoot, path, &staged, &error,
+            [cancelled]() { return cancelled->load(); }, progress, sourceIdentity);
+        return QVariantMap{{"ok", ok}, {"path", staged},
+                           {"error", error.isEmpty() ? QStringLiteral("ROM DOWNLOAD FAILED") : error}};
+    }));
+}
+
+void RetroBackend::preparePort(const QString &portId, const QString &engine, const QString &romPath)
+{
+    if (m_portPreparationWatcher) {
+        emit errorOccurred(QStringLiteral("THE PREVIOUS PORT PREPARATION IS STILL CLOSING"));
+        return;
+    }
+    stop_game();
+    GamePortDefinition port;
+    for (const auto &candidate : GamePortCatalog::load(m_appRoot))
+        if (candidate.id == portId) { port = candidate; break; }
+    const QString sourceRoot = gamesRoot();
+    const QString sourceIdentity = setting(QStringLiteral("retronas_host")) + QLatin1Char('/')
+        + setting(QStringLiteral("retronas_share")) + QLatin1Char('/') + setting(QStringLiteral("retronas_path"));
+    const bool cacheDisc = port.romAccess == QLatin1String("direct") && pathIsInside(romPath, mountPoint());
+    const QString dataRoot = m_dataRoot;
+    const qint64 limit = RomCache::configuredLimit(setting(QStringLiteral("rom_cache_limit")));
+    auto cancelled = std::make_shared<std::atomic_bool>(false);
+    m_portPreparationCancelled = cancelled;
+    auto *watcher = new QFutureWatcher<QVariantMap>(this);
+    m_portPreparationWatcher = watcher;
+    connect(watcher, &QFutureWatcher<QVariantMap>::finished, this, [this, watcher, cancelled, portId]() {
+        const QVariantMap result = watcher->result();
+        m_portPreparationWatcher = nullptr;
+        watcher->deleteLater();
+        emit runningChanged(false);
+        if (cancelled->load()) return;
+        if (!result.value(QStringLiteral("ok")).toBool()) {
+            emit errorOccurred(result.value(QStringLiteral("error")).toString());
+            return;
+        }
+        launchLocalPort(portId, result.value(QStringLiteral("path")).toString(), true);
+    });
+    const auto progress = preparationProgress(cancelled);
+    emit runningChanged(true);
+    emit gamePreparing(port.title);
+    emit downloadProgress(0, QFileInfo(romPath).size(), 0);
+    watcher->setFuture(QtConcurrent::run([port, engine, romPath, dataRoot, cancelled, progress, limit, sourceRoot, cacheDisc, sourceIdentity]() {
+        QString staged, error, source = romPath;
+        if (cacheDisc && !RomCache(dataRoot, limit).stageLibraryGame(sourceRoot, romPath, &source, &error,
+                [cancelled]() { return cancelled->load(); }, progress, sourceIdentity))
+            return QVariantMap{{"ok", false}, {"error", error}};
+        const bool ok = GamePortCatalog::stageRom(port, source, dataRoot, &staged, &error, engine,
+                                                  [cancelled]() { return cancelled->load(); }, progress, limit);
+        return QVariantMap{{QStringLiteral("ok"), ok}, {QStringLiteral("path"), staged},
+                           {QStringLiteral("error"), error.isEmpty() ? QStringLiteral("PORT ROM PREPARATION FAILED") : error}};
+    }));
+}
+
+void RetroBackend::launchLocalPort(const QString &portId, const QString &romPath, bool prepared)
 {
     GamePortDefinition port;
     bool found = false;
@@ -2502,7 +2723,8 @@ void RetroBackend::launchLocalPort(const QString &portId, const QString &romPath
     }
 
     const QString userRoot = GamePortCatalog::portUserRoot(m_dataRoot, port);
-    const bool allowedRom = pathIsInside(romPath, gamesRoot())
+    const bool allowedRom = (prepared && pathIsInside(romPath, QDir(m_dataRoot).filePath("rom-cache/files")))
+        || pathIsInside(romPath, gamesRoot())
         || pathIsInside(romPath, userRoot)
         || (desktopRetroNasCacheMode()
             && lexicalPathIsInside(romPath, desktopRetroNasDownloadRoot()));
@@ -2521,15 +2743,11 @@ void RetroBackend::launchLocalPort(const QString &portId, const QString &romPath
         }
     }
 
-    QString stagedRom;
-    QString stageError;
-    if (!GamePortCatalog::stageRom(
-            port, romPath, m_dataRoot, &stagedRom, &stageError, engine)) {
-        emit errorOccurred(stageError.isEmpty()
-                               ? QStringLiteral("PORT ROM VALIDATION FAILED")
-                               : stageError);
+    if (!prepared) {
+        preparePort(portId, engine, romPath);
         return;
     }
+    const QString stagedRom = romPath;
 
     stop_game();
 
@@ -2644,6 +2862,12 @@ void RetroBackend::launchLocalPort(const QString &portId, const QString &romPath
 
 void RetroBackend::stop_game()
 {
+    const bool downloading = !m_pendingRemotePrimaryPath.isEmpty();
+    if (m_portPreparationWatcher && m_portPreparationCancelled
+            && !m_portPreparationCancelled->exchange(true)) {
+        emit runningChanged(false);
+        emit gameFinished();
+    }
     if (m_retroNasTransferProcess) {
         m_retroNasTransferProcess->disconnect(this);
         if (m_retroNasTransferProcess->state() != QProcess::NotRunning) {
@@ -2659,6 +2883,16 @@ void RetroBackend::stop_game()
         m_activeRemoteTransferPath.clear();
     }
 
+    if (downloading) {
+        m_retroNasTransferQueue.clear();
+        m_retroNasQueuedPaths.clear();
+        m_pendingRemoteSystemId.clear();
+        m_pendingRemotePrimaryPath.clear();
+        QFile::remove(m_remotePartialPath);
+        m_remotePartialPath.clear();
+        emit runningChanged(false);
+        emit gameFinished();
+    }
     if (!m_process)
         return;
 

@@ -38,5 +38,11 @@
       "starship"
     ]
   },
-  "launchArguments": []
+  "launchArguments": [],
+  "romValidation": "name",
+  "romNameHints": [
+    "star fox 64",
+    "lylat wars",
+    "baserom.sf64."
+  ]
 }

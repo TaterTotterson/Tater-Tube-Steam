@@ -14,10 +14,15 @@ a portable GitHub release that can be added to Steam as a non-Steam
 application. It keeps Tater Tube, PC Link, Game Center, and RetroNAS while
 replacing Raspberry Pi appliance controls with desktop-safe behavior.
 
-The original ready-to-flash Raspberry Pi edition remains available in the
-[Tater Tube Pi repository](https://github.com/TaterTotterson/Tater-Tube).
-The two repositories are independent, so Steam-specific packaging work does
-not replace or overwrite the Pi project.
+Ready-to-flash Raspberry Pi and muOS handheld images are available in the
+[Tater Tube image repository](https://github.com/TaterTotterson/Tater-Tube).
+
+**[Download for Steam Deck and Linux](https://github.com/TaterTotterson/Tater-Tube-Steam/releases/latest)**
+· [What changed in 1.9.8](CHANGELOG.md)
+
+Game Center now finds port ROMs by filename, shows download progress, and
+manages storage for downloaded games. Home cancels preparation; saves and
+settings are kept when older downloads are removed.
 
 See the [Steam Deck installation guide](docs/STEAM-DECK-INSTALL.md) and
 [desktop build and packaging notes](docs/STEAM.md).
@@ -72,8 +77,11 @@ Run Tater Tube Server on a NAS, desktop, or home server, usually through Docker.
 
 - Browses RetroNAS ROM folders organized by manufacturer and system
 - Launches directly into RetroArch
-- Supports common Pi-friendly systems through Nintendo 64 and PlayStation when matching cores are available
+- Supports common retro systems through Nintendo 64 and PlayStation when matching cores are available
 - Uses one global RetroPad controller map across cores
+- Matches port ROM filenames without MD5/SHA scans
+- Shows ROM download progress; Home cancels preparation
+- Shares a bounded ROM cache with least recently played eviction
 
 ### PC Link
 
@@ -84,7 +92,7 @@ Run Tater Tube Server on a NAS, desktop, or home server, usually through Docker.
 
 ### Local Files
 
-- Browses folders on the Pi
+- Browses folders on your device
 - Plays common video formats
 - Supports `m3u` and `m3u8` playlists
 - Loop and shuffle options

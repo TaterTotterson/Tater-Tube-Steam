@@ -9,6 +9,9 @@
 #include <QVariantMap>
 #include <QSet>
 #include <QStringList>
+#include <atomic>
+#include <memory>
+#include "RomCache.h"
 
 #ifdef Q_OS_LINUX
 #include <xf86drm.h>
@@ -59,8 +62,11 @@ signals:
     void dynamicOptionsReady(const QString &key, const QVariant &options);
     void mountFinished(bool ok, const QString &message);
     void systemsLoaded(const QVariantList &systems);
+    void libraryScanProgress(const QString &message);
     void gamesLoaded(const QVariantList &games);
     void gameStarted(const QString &title);
+    void gamePreparing(const QString &title);
+    void downloadProgress(qint64 received, qint64 total, double bytesPerSecond);
     void gameFinished();
     void errorOccurred(const QString &message);
     void runningChanged(bool running);
@@ -104,8 +110,8 @@ private:
     void finishDesktopRetroNasDownload(bool ok, const QString &error = QString());
     void queueDesktopRetroNasCompanions(const QString &relativePath,
                                         const QString &localPath);
-    void pruneDesktopRetroNasDownloadCache() const;
-    void launchLocalGame(const QString &systemId, const QString &path);
+    bool pruneDesktopRetroNasDownloadCache(QString *error) const;
+    void launchLocalGame(const QString &systemId, const QString &path, bool prepared = false);
     bool unmountDesktopRetroNas() const;
     QString systemDirectory(const SystemDef &def) const;
     QString corePath(const SystemDef &def,
@@ -139,7 +145,10 @@ private:
     int gameCount(const SystemDef &def, const QString &dirPath, int limit = 9999) const;
     void seedBundledRetroarchSystemFiles(const QString &destinationRoot) const;
     QString writeRetroarchConfig();
-    void launchLocalPort(const QString &portId, const QString &romPath);
+    void launchLocalPort(const QString &portId, const QString &romPath, bool prepared = false);
+    void prepareLibraryGame(const QString &systemId, const QString &path);
+    RomCache::Progress preparationProgress(const std::shared_ptr<std::atomic_bool> &cancelled);
+    void preparePort(const QString &portId, const QString &engine, const QString &romPath);
     QString credentialsFilePath() const;
     bool writeCredentialsFile(const QString &username, const QString &password,
                               QString *pathOut, QString *errorOut) const;
@@ -162,11 +171,14 @@ private:
     QProcess *m_coreInstallProcess = nullptr;
     QProcess *m_retroNasTransferProcess = nullptr;
     QFutureWatcher<QVariantMap> *m_gameCacheWatcher = nullptr;
+    QFutureWatcher<QVariantMap> *m_portPreparationWatcher = nullptr;
+    std::shared_ptr<std::atomic_bool> m_portPreparationCancelled;
     QStringList m_retroNasTransferQueue;
     QSet<QString> m_retroNasQueuedPaths;
     QString m_pendingRemoteSystemId;
     QString m_pendingRemotePrimaryPath;
     QString m_activeRemoteTransferPath;
+    QString m_remotePartialPath;
     QString m_currentTitle;
     QString m_currentPortId;
     QByteArray m_gamePortOutput;
