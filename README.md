@@ -18,7 +18,7 @@ Ready-to-flash Raspberry Pi and muOS handheld images are available in the
 [Tater Tube image repository](https://github.com/TaterTotterson/Tater-Tube).
 
 **[Download for Steam Deck and Linux](https://github.com/TaterTotterson/Tater-Tube-Steam/releases/latest)**
-· [What changed in 1.9.8](CHANGELOG.md)
+· [What changed in 1.9.9](CHANGELOG.md)
 
 Game Center now finds port ROMs by filename, shows download progress, and
 manages storage for downloaded games. Home cancels preparation; saves and

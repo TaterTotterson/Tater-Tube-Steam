@@ -1,6 +1,6 @@
 # Changes
 
-## 1.9.8 — December 12, 2026
+## 1.9.9 — December 12, 2026
 
 - Finds ROMs for all six bundled game ports by filename, without scanning ROM
   contents for MD5/SHA checks or starting an extraction preflight. The engine
@@ -13,6 +13,7 @@
   space is needed, preserving saves, settings and source libraries.
 - Supports the same preparation and storage controls for mounted RetroNAS
   libraries and the download-only fallback when FUSE is unavailable.
+- Keeps the Steam release builder working with Debian's archived packages.
 - Adds regression coverage for filename matching, download progress, safe
   cancellation, retrying downloads and cache eviction.
 

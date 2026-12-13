@@ -1,11 +1,11 @@
 {
-  "version": "v1.9.8",
-  "app_version": "1.9.8",
+  "version": "v1.9.9",
+  "app_version": "1.9.9",
   "channel": "main",
   "repo": "https://github.com/TaterTotterson/Tater-Tube-Steam",
   "manifest_url": "https://github.com/TaterTotterson/Tater-Tube-Steam/releases/latest/download/update-manifest.json",
-  "binary_archive": "https://github.com/TaterTotterson/Tater-Tube-Steam/releases/download/v1.9.8/Tater-Tube-Steam-v1.9.8-linux-x86_64.tar.zst",
-  "source_archive": "https://github.com/TaterTotterson/Tater-Tube-Steam/archive/refs/tags/v1.9.8.tar.gz",
+  "binary_archive": "https://github.com/TaterTotterson/Tater-Tube-Steam/releases/download/v1.9.9/Tater-Tube-Steam-v1.9.9-linux-x86_64.tar.zst",
+  "source_archive": "https://github.com/TaterTotterson/Tater-Tube-Steam/archive/refs/tags/v1.9.9.tar.gz",
   "notes": [
     "Matches all six bundled game-port ROMs by filename without MD5/SHA scans or preflight extraction.",
     "Shows game download progress, transferred bytes and speed, with Home to cancel preparation safely.",
